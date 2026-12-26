@@ -2,6 +2,8 @@ import { MODULES, getModule, getLesson, TOTAL_ITEMS, FIELD_NOTES, PHOTO_CREDITS 
 import { mountWidget } from './widgets.js';
 import { initAuth, onAuth, getUser, api, openAuthModal } from './auth.js';
 import { viewCollage } from './collage.js';
+import { emptyProgress as EMPTY, normalizeProgress, shuffleOptions } from './learn/core.js';
+import { todayHtml, viewPractice, viewShot, viewRoll, markActive, recordAnswer } from './learn/views.js';
 
 const app = document.getElementById('app');
 
@@ -9,7 +11,6 @@ const app = document.getElementById('app');
 // Progress belongs to the signed-in user. The old guest localStorage key is
 // migrated into the account on first login, then removed.
 const LEGACY_KEY = 'darkroom-progress-v1';
-const EMPTY = () => ({ lessons: {}, quizzes: {}, last: null });
 let progress = EMPTY();
 
 function takeLegacyLocal() {
@@ -28,21 +29,29 @@ function mergeProgress(a, b) {
     const cur = quizzes[mod];
     quizzes[mod] = cur ? { best: Math.max(cur.best, q.best), total: q.total } : q;
   }
-  return { lessons: { ...y.lessons, ...x.lessons }, quizzes, last: x.last || y.last || null };
+  return { ...normalizeProgress(y), lessons: { ...y.lessons, ...x.lessons }, quizzes, last: x.last || y.last || null };
 }
 
-let syncTimer = null;
+let syncTimer = null, unsaved = null;
+function flushProgress(keepalive = false) {
+  clearTimeout(syncTimer);
+  if (!unsaved || !getUser()) return;
+  const body = JSON.stringify({ progress: unsaved });
+  unsaved = null;
+  api('/api/progress', { method: 'PUT', body, keepalive }).catch(() => {});
+}
 function saveProgress(p) {
   if (!getUser()) return;
+  unsaved = p;
   clearTimeout(syncTimer);
-  syncTimer = setTimeout(() => {
-    api('/api/progress', { method: 'PUT', body: JSON.stringify({ progress: p }) }).catch(() => {});
-  }, 600);
+  syncTimer = setTimeout(flushProgress, 600);
 }
+// closing or switching away right after an answer must not lose it
+document.addEventListener('visibilitychange', () => { if (document.hidden) flushProgress(true); });
 
 function adoptServerProgress(serverProgress) {
   const legacy = takeLegacyLocal();
-  progress = legacy ? mergeProgress(legacy, serverProgress) : (serverProgress || EMPTY());
+  progress = legacy ? mergeProgress(legacy, serverProgress) : normalizeProgress(serverProgress);
   if (legacy) saveProgress(progress);
 }
 
@@ -59,6 +68,7 @@ onAuth('login', (serverProgress) => {
 });
 
 onAuth('logout', () => {
+  unsaved = null;
   progress = EMPTY();
   location.hash = '#/';
   route();
@@ -67,6 +77,7 @@ onAuth('logout', () => {
 const lessonKey = (m, l) => `${m}/${l}`;
 const isLessonDone = (m, l) => !!progress.lessons[lessonKey(m, l)];
 const isQuizDone = (m) => !!progress.quizzes[m];
+const learnCtx = { app, setNav, progress: () => progress, save: () => saveProgress(progress), userId: () => getUser().id };
 
 function moduleStats(mod) {
   const done = mod.lessons.filter(l => isLessonDone(mod.id, l.id)).length + (isQuizDone(mod.id) ? 1 : 0);
@@ -145,7 +156,8 @@ function viewHome() {
         <div class="dash-stat"><b>${MODULES.filter(m => moduleStats(m).pct === 100).length}</b><span>modules mastered</span></div>
       </div>
       ${resumeHtml}
-    </section>` : `
+    </section>
+    ${todayHtml(progress)}` : `
     <section class="dash dash-cta">
       <div>
         <span class="mono" style="color:var(--amber)">FREE MEMBERSHIP</span>
@@ -208,6 +220,17 @@ function viewHome() {
 
   app.querySelector('[data-cta-register]')?.addEventListener('click', () => openAuthModal('register'));
   app.querySelector('[data-cta-signin]')?.addEventListener('click', () => openAuthModal('signin'));
+  bindTracks();
+}
+
+function bindTracks() {
+  app.querySelectorAll('[data-track]').forEach(b => b.addEventListener('click', () => {
+    progress.track = b.dataset.track;
+    saveProgress(progress);
+    app.querySelector('.today').outerHTML = todayHtml(progress);
+    bindTracks();
+    app.querySelector(`[data-track="${progress.track}"]`).focus();
+  }));
 }
 
 function firstUnfinishedModule() {
@@ -308,6 +331,7 @@ function viewLesson(mid, lid) {
       <h1>${les.title}</h1>
     </div>
     <div class="lesson-body">${renderBlocks(les.blocks)}</div>
+    ${les.blocks.some(b => b.type === 'assignment') ? `<a class="btn btn-ghost btn-small" href="#/shot/${mid}/${lid}">${progress.shots[lessonKey(mid, lid)]?.t && !progress.shots[lessonKey(mid, lid)].gone ? 'Review my shot' : 'Log my shot'} ▸</a>` : ''}
     <div class="lesson-nav">
       <div>${prev ? `<a class="btn btn-ghost btn-small" href="#/lesson/${mid}/${prev.id}">◂ ${esc(prev.title)}</a>` : `<a class="btn btn-ghost btn-small" href="#/module/${mid}">◂ Module overview</a>`}</div>
       <button class="btn ${done ? 'btn-ghost complete-btn done' : 'btn-primary complete-btn'}" data-complete>${done ? '✓ Completed' : 'Mark complete'}</button>
@@ -320,7 +344,7 @@ function viewLesson(mid, lid) {
   app.querySelector('[data-complete]').addEventListener('click', (e) => {
     const k = lessonKey(mid, lid);
     if (progress.lessons[k]) delete progress.lessons[k];
-    else progress.lessons[k] = true;
+    else { progress.lessons[k] = true; markActive(progress); }
     saveProgress(progress);
     const nowDone = !!progress.lessons[k];
     e.target.textContent = nowDone ? '✓ Completed' : 'Mark complete';
@@ -352,23 +376,26 @@ function viewQuiz(mid) {
 
   function renderQuestion() {
     const q = questions[current];
+    const opts = shuffleOptions(q);           // the source data favours one position
     body.innerHTML = `
       <div class="quiz-progress">${questions.map((_, i) =>
         `<i class="${results[i] === true ? 'done' : results[i] === false ? 'wrong' : ''}"></i>`).join('')}</div>
       <div class="quiz-q">${current + 1}. ${q.q}</div>
       <div class="quiz-opts">
-        ${q.options.map((o, i) => `<button class="quiz-opt" data-opt="${i}"><span class="key">${'ABCD'[i]}</span><span>${o}</span></button>`).join('')}
+        ${opts.map((o, i) => `<button class="quiz-opt" data-opt="${i}"><span class="key">${'ABCD'[i]}</span><span>${o.text}</span></button>`).join('')}
       </div>
       <div data-why></div>`;
 
     body.querySelectorAll('[data-opt]').forEach(btn => btn.addEventListener('click', () => {
       const pick = +btn.dataset.opt;
-      const correct = pick === q.answer;
+      const correct = opts[pick].correct;
+      recordAnswer(progress, `${mid}:q${current}`, correct);
+      saveProgress(progress);
       results[current] = correct;
       if (correct) score++;
       body.querySelectorAll('[data-opt]').forEach((b, i) => {
         b.disabled = true;
-        if (i === q.answer) b.classList.add('correct');
+        if (opts[i].correct) b.classList.add('correct');
         else if (i === pick) b.classList.add('incorrect');
       });
       body.querySelector('[data-why]').innerHTML = `
@@ -392,6 +419,7 @@ function viewQuiz(mid) {
     const prev = progress.quizzes[mid];
     const best = Math.max(score, prev ? prev.best : 0);
     progress.quizzes[mid] = { best, total: questions.length };
+    markActive(progress);
     saveProgress(progress);
     updateTopbar();
     const pct = score / questions.length;
@@ -423,7 +451,7 @@ function nextModuleId(mid) {
 /* ---------------- membership gate ---------------- */
 function viewGate() {
   const section = location.hash.slice(2).split('/')[0];
-  setNav(section === 'collage' ? 'collage' : 'syllabus');   // highlight what the visitor asked for
+  setNav(['practice', 'shot', 'roll'].includes(section) ? 'practice' : 'syllabus');   // highlight what the visitor asked for
   pendingHash = location.hash;               // return here after login
   app.innerHTML = `
   <div class="view gate">
@@ -431,7 +459,7 @@ function viewGate() {
       <div class="filmstrip"><img class="ph" src="img/hero.jpg" alt="A photograph from the darkroom"></div>
       <span class="mono" style="color:var(--amber)">MEMBERS' DARKROOM</span>
       <h1>Step into the darkroom.</h1>
-      <p>The course is free — it just needs a name on the door. Create an account (or sign in) to open the lessons; your progress and quiz scores are saved to your account and follow you on every device.</p>
+      <p>The course is free — it just needs a name on the door. Create an account (or sign in) to open the lessons; your progress, practice and quiz scores are saved to your account and follow you on every device.</p>
       <div class="hero-cta" style="justify-content:center">
         <button class="btn btn-primary" data-gate-register>Create free account</button>
         <button class="btn btn-ghost" data-gate-signin>I have an account</button>
@@ -444,7 +472,7 @@ function viewGate() {
 }
 
 /* ---------------- router ---------------- */
-const GATED = new Set(['module', 'lesson', 'quiz']);   // the Collage Maker is open to guests; course routes need an account
+const GATED = new Set(['module', 'lesson', 'quiz', 'practice', 'shot', 'roll']);   // the Collage Maker is open to guests; course routes need an account
 
 function route() {
   const hash = location.hash.slice(2) || '';
@@ -463,6 +491,9 @@ function route() {
   if (parts[0] === 'module' && parts[1]) return viewModule(parts[1]);
   if (parts[0] === 'lesson' && parts[1] && parts[2]) return viewLesson(parts[1], parts[2]);
   if (parts[0] === 'quiz' && parts[1]) return viewQuiz(parts[1]);
+  if (parts[0] === 'practice') return viewPractice(learnCtx);
+  if (parts[0] === 'shot' && parts[1] && parts[2]) return viewShot(learnCtx, parts[1], parts[2]);
+  if (parts[0] === 'roll') return viewRoll(learnCtx);
   if (parts[0] === 'syllabus') return viewSyllabus();
   if (parts[0] === 'fieldnotes') return viewFieldNotes();
   if (parts[0] === 'collage') { setNav('collage'); return viewCollage(app); }

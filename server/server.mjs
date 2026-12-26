@@ -155,6 +155,26 @@ async function verifyGoogleToken(credential) {
   return p; // { sub, email, name, picture, ... }
 }
 
+// --- progress ---
+// Tabs left open and second devices can send an older copy. For the parts that
+// carry a timestamp the newest entry wins; active days are combined.
+const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+function newest(a, b) {
+  const out = { ...obj(a) };
+  for (const [k, v] of Object.entries(obj(b))) if (v && typeof v === 'object' && !(out[k]?.t > v.t)) out[k] = v;
+  return out;
+}
+function mergedDays(a, b) {
+  const out = {};
+  for (const [k, n] of [...Object.entries(obj(a)), ...Object.entries(obj(b))]) if (/^\d{4}-\d\d-\d\d$/.test(k)) out[k] = Math.max(out[k] || 0, +n || 0);
+  return Object.fromEntries(Object.entries(out).sort().slice(-400));
+}
+const nextProgress = (old, p) => ({
+  lessons: p.lessons || {}, quizzes: p.quizzes || {}, last: p.last || null,
+  review: newest(old.review, p.review), shots: newest(old.shots, p.shots), days: mergedDays(old.days, p.days),
+  track: typeof p.track === 'string' ? p.track.slice(0, 40) : old.track || null,
+});
+
 // --- routes ---
 const routes = {
   'GET /api/healthz': async (req, res) => send(res, 200, { ok: true }),
@@ -228,7 +248,8 @@ const routes = {
     if (!userId) return send(res, 401, { error: 'Not signed in.' });
     const p = body.progress;
     if (!p || typeof p !== 'object' || Array.isArray(p)) return send(res, 400, { error: 'Bad progress payload.' });
-    const data = JSON.stringify({ lessons: p.lessons || {}, quizzes: p.quizzes || {}, last: p.last || null });
+    const row = getProgress.get(userId);
+    const data = JSON.stringify(nextProgress(row ? JSON.parse(row.data) : {}, p));
     if (data.length > 50 * 1024) return send(res, 413, { error: 'Progress payload too large.' });
     putProgress.run(userId, data);
     send(res, 200, { ok: true });
